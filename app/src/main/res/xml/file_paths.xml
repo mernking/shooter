@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="shooter_movies" path="Movies/" />
+    <external-files-path name="shooter_pictures" path="Pictures/" />
+    <cache-path name="shooter_cache" path="." />
+</paths>

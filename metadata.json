@@ -1,0 +1,6 @@
+{
+  "name": "Shooter",
+  "description": "Pro DSLR & Cinema Camera with Blackmagic-style manual controls, LUT color grading, low-light boost, 16:9 YouTube portrait-hold capture, and laptop webcam streaming.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

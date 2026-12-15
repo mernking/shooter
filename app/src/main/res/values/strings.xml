@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">Shooter</string>
+    <string name="tagline_pro_cinema">PRO CINEMA · DSLR</string>
+    <string name="permission_title">Camera &amp; Audio Access</string>
+    <string name="permission_subtitle">Shooter needs camera and microphone access for manual DSLR capture, 4K high-bitrate video, and laptop webcam streaming.</string>
+    <string name="permission_grant">Enable Camera &amp; Mic</string>
+    <string name="mode_cinema">CINE</string>
+    <string name="mode_youtube">YT 16:9</string>
+    <string name="mode_photo">RAW+J</string>
+    <string name="mode_night">NIGHT</string>
+    <string name="mode_webcam">WEBCAM</string>
+    <string name="cd_record">Record video</string>
+    <string name="cd_stop_record">Stop recording</string>
+    <string name="cd_shutter">Capture photo</string>
+    <string name="cd_switch_camera">Switch front or rear lens</string>
+    <string name="cd_gallery">Open recorded clips and photos</string>
+    <string name="cd_color_grade">Open color grading and LUT profiles</string>
+    <string name="cd_webcam_link">Open laptop webcam and direct save link</string>
+    <string name="cd_settings">Open cinema camera menu</string>
+    <string name="cd_disp_toggle">Toggle clean viewfinder HUD</string>
+    <string name="cd_flash_toggle">Toggle torch or flash</string>
+    <string name="cd_awb_toggle">Toggle auto white balance or manual Kelvin</string>
+    <string name="cd_ael_toggle">Toggle auto exposure lock</string>
+    <string name="cd_focus_peaking">Toggle focus peaking overlay</string>
+    <string name="cd_flag_clip">Flag current moment</string>
+    <string name="cd_back">Navigate back</string>
+</resources>
