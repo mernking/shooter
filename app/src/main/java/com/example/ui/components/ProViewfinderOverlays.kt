@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.view.Surface
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -52,6 +53,7 @@ fun ProViewfinderOverlays(
     telemetry: DeviceTelemetry,
     focusReticleNormalized: Pair<Float, Float>?,
     isPortraitHoldYoutube: Boolean,
+    displayRotation: Int = Surface.ROTATION_0,
     modifier: Modifier = Modifier,
 ) {
     Box(modifier = modifier.fillMaxSize()) {
@@ -66,10 +68,10 @@ fun ProViewfinderOverlays(
             var frameHeight = h
 
             if (showAspectMatte) {
-                val targetAspect = if (isPortraitHoldYoutube) {
+                val targetAspect = if (isPortraitHoldYoutube && settings.aspectFrame == AspectRatioFrame.RATIO_FULL) {
                     16f / 9f
                 } else {
-                    settings.aspectFrame.rational.toFloat()
+                    settings.effectiveAspectRatioFloat()
                 }
                 val currentAspect = w / h.coerceAtLeast(1f)
                 if (abs(currentAspect - targetAspect) > 0.05f) {
@@ -113,14 +115,21 @@ fun ProViewfinderOverlays(
                     }
                 }
 
-                // Artificial Horizon Spirit Level (Center)
+                // Artificial Horizon Spirit Level (Center, display-rotation compensated)
                 val cx = frameLeft + frameWidth / 2f
                 val cy = frameTop + frameHeight / 2f
-                val isLevel = abs(telemetry.rollDegrees) < 1.5f
+                val rollOffset = when (displayRotation) {
+                    Surface.ROTATION_90 -> -90f
+                    Surface.ROTATION_270 -> 90f
+                    Surface.ROTATION_180 -> 180f
+                    else -> 0f
+                }
+                val adjustedRoll = ((telemetry.rollDegrees + rollOffset + 540f) % 360f) - 180f
+                val isLevel = abs(adjustedRoll) < 1.5f
                 val levelColor = if (isLevel) LevelGreen.copy(alpha = 0.8f) else TitaniumWhite.copy(alpha = 0.45f)
                 val barHalf = 40.dp.toPx()
 
-                rotate(degrees = telemetry.rollDegrees.coerceIn(-45f, 45f), pivot = Offset(cx, cy)) {
+                rotate(degrees = adjustedRoll.coerceIn(-45f, 45f), pivot = Offset(cx, cy)) {
                     drawLine(
                         color = levelColor,
                         start = Offset(cx - barHalf, cy),
@@ -225,7 +234,13 @@ fun ProViewfinderOverlays(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (settings.aiBlurEnabled) {
-                    ScopeChip(text = "AI BOKEH", accent = TallyOrange)
+                    val badgeText = telemetry.bokehMode.badge.ifBlank { "AI BOKEH..." }
+                    val badgeAccent = when (telemetry.bokehMode) {
+                        com.example.camera.BokehActiveMode.AI_PERSON -> PeakingCyan
+                        com.example.camera.BokehActiveMode.OPTICAL_DOF -> AmberRing
+                        else -> TallyOrange
+                    }
+                    ScopeChip(text = badgeText, accent = badgeAccent)
                 }
                 if (settings.faceDetectionEnabled && telemetry.detectedFaces.isNotEmpty()) {
                     ScopeChip(text = "FACE ${telemetry.detectedFaces.size}", accent = PeakingCyan)

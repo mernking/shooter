@@ -20,8 +20,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Refresh
+import com.example.camera.AudioInputDeviceOption
+import com.example.ui.theme.CinemaRed
+import com.example.ui.theme.LevelGreen
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -426,6 +433,8 @@ fun IsoAndKelvinPanel(
 fun CinemaFullMenuPanel(
     settings: ManualCameraSettings,
     capabilities: CameraHardwareCapabilities,
+    hasAudioPermission: Boolean,
+    audioDevices: List<AudioInputDeviceOption>,
     onResolution: (VideoResolution) -> Unit,
     onBitrate: (VideoBitrateTier) -> Unit,
     onFps: (CinemaFps) -> Unit,
@@ -434,12 +443,20 @@ fun CinemaFullMenuPanel(
     onToggleLowLight: () -> Unit,
     onToggleAiBlur: () -> Unit,
     onAiBlurStrength: (Float) -> Unit,
+    onToggleAutoProcessPortrait: () -> Unit,
     onToggleFaceDetection: () -> Unit,
     onToggleHdr10: () -> Unit,
     onToggleFocusPeaking: () -> Unit,
     onToggleZebra: () -> Unit,
     onToggleGrid: () -> Unit,
     onToggleHistogram: () -> Unit,
+    onRequestAudioPermission: () -> Unit,
+    onToggleAudioCapture: () -> Unit,
+    onSelectAudioDevice: (AudioInputDeviceOption) -> Unit,
+    onRefreshAudioDevices: () -> Unit,
+    onPickStorageFolder: () -> Unit,
+    onResetDefaultStorage: () -> Unit,
+    onOpenCameraPicker: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -465,6 +482,174 @@ fun CinemaFullMenuPanel(
             )
             IconButton(onClick = onClose, modifier = Modifier.size(30.dp)) {
                 Icon(Icons.Rounded.Close, contentDescription = "Close cinema menu", tint = TitaniumWhite)
+            }
+        }
+
+        // MULTI-CAMERA & DUAL RECORDING SHORTCUT
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(DialSurface.copy(alpha = 0.9f))
+                .border(
+                    1.dp,
+                    if (settings.dualCameraEnabled) PeakingCyan else HairlineStroke,
+                    RoundedCornerShape(12.dp),
+                )
+                .clickable {
+                    onClose()
+                    onOpenCameraPicker()
+                }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(Icons.Rounded.Cameraswitch, contentDescription = null, tint = TallyOrange, modifier = Modifier.size(20.dp))
+                Column {
+                    Text(
+                        text = if (settings.dualCameraEnabled) "Dual Camera (${settings.dualLayout.label})" else "Camera Lenses & Dual Recording",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TitaniumWhite,
+                    )
+                    Text(
+                        text = "${capabilities.availableLenses.size.coerceAtLeast(2)} lenses · PiP, Podcast, Grid, Director",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SlateSilver,
+                    )
+                }
+            }
+            Text(
+                text = "Select",
+                style = MaterialTheme.typography.labelMedium,
+                color = PeakingCyan,
+            )
+        }
+
+        // STORAGE LOCATION PICKER (Android SAF Folder / SD Card)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(DialSurface.copy(alpha = 0.9f))
+                .border(1.dp, HairlineStroke, RoundedCornerShape(12.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = AmberRing, modifier = Modifier.size(18.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "STORAGE LOCATION", style = MaterialTheme.typography.labelSmall, color = SlateSilver)
+                    Text(text = settings.customStorageLabel, style = MaterialTheme.typography.labelLarge, color = TitaniumWhite)
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(TallyOrange.copy(alpha = 0.22f))
+                        .border(1.dp, TallyOrange, RoundedCornerShape(10.dp))
+                        .clickable(onClick = onPickStorageFolder)
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("Choose Folder / SD", style = MaterialTheme.typography.labelMedium, color = TallyOrange)
+                }
+                if (settings.customStorageTreeUri != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(DialElevated)
+                            .border(1.dp, HairlineStroke, RoundedCornerShape(10.dp))
+                            .clickable(onClick = onResetDefaultStorage)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("Default", style = MaterialTheme.typography.labelMedium, color = SlateSilver)
+                    }
+                }
+            }
+        }
+
+        // AUDIO & MICROPHONE INPUT DEVICE
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(DialSurface.copy(alpha = 0.9f))
+                .border(1.dp, HairlineStroke, RoundedCornerShape(12.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (settings.audioCaptureEnabled && hasAudioPermission) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                        contentDescription = null,
+                        tint = if (settings.audioCaptureEnabled && hasAudioPermission) LevelGreen else CinemaRed,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(text = "AUDIO & MICROPHONE INPUT", style = MaterialTheme.typography.labelSmall, color = SlateSilver)
+                }
+                IconButton(onClick = onRefreshAudioDevices, modifier = Modifier.size(26.dp)) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh microphones", tint = SlateSilver, modifier = Modifier.size(16.dp))
+                }
+            }
+            if (!hasAudioPermission) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(TallyOrange)
+                        .clickable(onClick = onRequestAudioPermission)
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("Grant Microphone Permission", style = MaterialTheme.typography.labelMedium, color = TitaniumWhite)
+                }
+            }
+            MenuToggleRow(
+                title = "Record Audio in Video Clips",
+                subtitle = "48 kHz AAC 192 kbps camcorder audio track",
+                checked = settings.audioCaptureEnabled,
+                onCheckedChange = { onToggleAudioCapture() },
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                audioDevices.forEach { dev ->
+                    val selected = settings.selectedAudioDeviceId == dev.id
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) LevelGreen.copy(alpha = 0.2f) else DialElevated)
+                            .border(1.dp, if (selected) LevelGreen else HairlineStroke, RoundedCornerShape(10.dp))
+                            .clickable { onSelectAudioDevice(dev) }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            text = "${dev.name} (${dev.typeLabel})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) LevelGreen else TitaniumWhite,
+                        )
+                    }
+                }
             }
         }
 
@@ -512,6 +697,12 @@ fun CinemaFullMenuPanel(
                     onValueChange = onAiBlurStrength,
                 )
             }
+            MenuToggleRow(
+                title = "Post-Record Portrait Video Processing",
+                subtitle = "After recording stops, renders smooth bokeh + LUT while keeping original master",
+                checked = settings.autoProcessPortraitVideo,
+                onCheckedChange = { onToggleAutoProcessPortrait() },
+            )
             MenuToggleRow(
                 title = "AI Face Detection & Auto-AF",
                 subtitle = "Real-time face tracking brackets & priority focus",

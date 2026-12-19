@@ -39,7 +39,29 @@ enum class AspectRatioFrame(val label: String, val rational: Rational) {
     RATIO_4_3("4:3", Rational(4, 3)),
     RATIO_1_1("1:1", Rational(1, 1)),
     RATIO_239_1("2.39:1", Rational(239, 100)),
+    RATIO_CUSTOM("CUSTOM", Rational(21, 9)),
 }
+
+enum class DualCameraLayout(val label: String, val description: String) {
+    PIP("PiP", "Main full-screen + inset corner cam"),
+    PODCAST("Podcast", "50/50 split for two hosts"),
+    GRID("Grid", "Balanced studio 2-up grid"),
+    DIRECTORS("Director", "70/30 hero + side reaction cam"),
+}
+
+data class CameraLensOption(
+    val id: String,
+    val label: String,
+    val badge: String,
+    val isBack: Boolean,
+    val focalMm: Int,
+)
+
+data class AudioInputDeviceOption(
+    val id: Int?,
+    val name: String,
+    val typeLabel: String,
+)
 
 enum class VideoResolution(val label: String, val shortLabel: String) {
     UHD_4K("4K UHD", "4K"),
@@ -59,6 +81,23 @@ enum class CinemaFps(val label: String, val fps: Int) {
     FPS_30("30", 30),
     FPS_60("60", 60),
 }
+
+enum class BokehActiveMode(val badge: String) {
+    OFF(""),
+    WARMING("AI BOKEH..."),
+    AI_PERSON("AI PERSON BOKEH"),
+    OPTICAL_DOF("OPTICAL DOF BOKEH"),
+}
+
+data class PostProcessingState(
+    val isProcessing: Boolean = false,
+    val progress: Float = 0f,
+    val currentFrame: Int = 0,
+    val totalFrames: Int = 0,
+    val statusText: String = "",
+    val sourceClipName: String = "",
+    val outputUri: Uri? = null,
+)
 
 enum class ShutterAngle(val label: String, val degrees: Int) {
     ANGLE_90("90.0°", 90),
@@ -90,6 +129,10 @@ data class ManualCameraSettings(
     val exposureMode: ExposureMode = ExposureMode.SHUTTER_PRIORITY,
     val focusMode: FocusMode = FocusMode.AF_C,
     val lensFacingBack: Boolean = true,
+    val selectedCameraId: String? = null,
+    val dualCameraEnabled: Boolean = false,
+    val secondaryCameraId: String? = null,
+    val dualLayout: DualCameraLayout = DualCameraLayout.PIP,
     val iso: Int = 400,
     val shutterSpeedNs: Long = 20_833_333L,
     val shutterAngle: ShutterAngle = ShutterAngle.ANGLE_180,
@@ -102,13 +145,16 @@ data class ManualCameraSettings(
     val aeLocked: Boolean = false,
     val zoomRatio: Float = 1.0f,
     val aspectFrame: AspectRatioFrame = AspectRatioFrame.RATIO_FULL,
-    val resolution: VideoResolution = VideoResolution.UHD_4K,
-    val bitrateTier: VideoBitrateTier = VideoBitrateTier.PRO,
-    val cinemaFps: CinemaFps = CinemaFps.FPS_24,
+    val customAspectWidth: Int = 21,
+    val customAspectHeight: Int = 9,
+    val resolution: VideoResolution = VideoResolution.FHD_1080,
+    val bitrateTier: VideoBitrateTier = VideoBitrateTier.HIGH,
+    val cinemaFps: CinemaFps = CinemaFps.FPS_30,
     val stabilizationEnabled: Boolean = true,
     val lowLightBoostEnabled: Boolean = false,
     val aiBlurEnabled: Boolean = false,
-    val aiBlurStrength: Float = 0.7f,
+    val aiBlurStrength: Float = 0.72f,
+    val autoProcessPortraitVideo: Boolean = true,
     val faceDetectionEnabled: Boolean = true,
     val torchEnabled: Boolean = false,
     val hdr10BitEnabled: Boolean = false,
@@ -117,8 +163,28 @@ data class ManualCameraSettings(
     val gridOverlayEnabled: Boolean = true,
     val histogramEnabled: Boolean = true,
     val cleanHudMode: Boolean = false,
+    val audioCaptureEnabled: Boolean = true,
+    val selectedAudioDeviceId: Int? = null,
+    val customStorageTreeUri: String? = null,
+    val customStorageLabel: String = "Default (Movies/Shooter)",
     val grading: ColorGradingSettings = ColorGradingSettings(),
-)
+) {
+    fun effectiveAspectRatioFloat(): Float {
+        return if (aspectFrame == AspectRatioFrame.RATIO_CUSTOM) {
+            customAspectWidth.coerceAtLeast(1).toFloat() / customAspectHeight.coerceAtLeast(1).toFloat()
+        } else {
+            aspectFrame.rational.toFloat()
+        }
+    }
+
+    fun activeAspectLabel(): String {
+        return if (aspectFrame == AspectRatioFrame.RATIO_CUSTOM) {
+            "${customAspectWidth}:${customAspectHeight}"
+        } else {
+            aspectFrame.label
+        }
+    }
+}
 
 data class CameraHardwareCapabilities(
     val isoRange: Range<Int> = Range(50, 6400),
@@ -134,6 +200,8 @@ data class CameraHardwareCapabilities(
     val supports4K: Boolean = true,
     val supports60Fps: Boolean = true,
     val focalLengthMm: Int = 26,
+    val availableLenses: List<CameraLensOption> = emptyList(),
+    val supportsDualConcurrent: Boolean = false,
 )
 
 data class DetectedFaceBox(
@@ -157,6 +225,7 @@ data class DeviceTelemetry(
     val lowLightBoostActive: Boolean = false,
     val averageLuma: Float = 0.5f,
     val detectedFaces: List<DetectedFaceBox> = emptyList(),
+    val bokehMode: BokehActiveMode = BokehActiveMode.OFF,
 )
 
 data class RecordingState(

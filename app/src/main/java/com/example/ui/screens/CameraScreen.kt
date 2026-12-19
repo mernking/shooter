@@ -1,11 +1,15 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.RenderEffect
+import android.net.Uri
 import android.os.Build
 import android.view.MotionEvent
+import android.view.OrientationEventListener
+import android.view.Surface
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,18 +41,22 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
@@ -57,11 +65,12 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -81,9 +90,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.request.videoFrameMillis
 import com.example.R
 import com.example.camera.ActiveDialTray
 import com.example.camera.CaptureMode
@@ -94,7 +106,10 @@ import com.example.camera.ShooterUiState
 import com.example.camera.ShooterViewModel
 import com.example.camera.WebcamServerStatus
 import com.example.camera.formatTimecode
+import com.example.ui.components.AspectRatioDropdownSheet
+import com.example.ui.components.AudioDeviceQuickSheet
 import com.example.ui.components.BlackmagicDPadRecordCluster
+import com.example.ui.components.CameraAndDualLayoutSheet
 import com.example.ui.components.CinemaFullMenuPanel
 import com.example.ui.components.CinemaShutterButton
 import com.example.ui.components.CircularAfMfButton
@@ -125,6 +140,13 @@ import com.example.ui.theme.TitaniumWhite
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
+private enum class ActiveSheetOverlay {
+    NONE,
+    ASPECT_DROPDOWN,
+    CAMERA_DUAL_PICKER,
+    AUDIO_DEVICES,
+}
+
 @Composable
 fun CameraScreen(
     viewModel: ShooterViewModel,
@@ -135,10 +157,12 @@ fun CameraScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val configuration = LocalConfiguration.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val audioDevices by viewModel.audioInputDevices.collectAsStateWithLifecycle()
     val webcamStatus by viewModel.webcamStatus.collectAsStateWithLifecycle()
     val aiBlurBitmap by viewModel.aiBlurBitmap.collectAsStateWithLifecycle()
 
     var isHoldSwitcherExpanded by remember { mutableStateOf(false) }
+    var activeOverlay by remember { mutableStateOf(ActiveSheetOverlay.NONE) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -148,6 +172,30 @@ fun CameraScreen(
         val aud = grants[Manifest.permission.RECORD_AUDIO] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         viewModel.updatePermissions(cam, aud)
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val cam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val aud = granted ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        viewModel.updatePermissions(cam, aud)
+    }
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            val folderName = runCatching {
+                DocumentFile.fromTreeUri(context, treeUri)?.name
+            }.getOrNull() ?: "Custom Folder"
+            viewModel.setCustomStorageFolder(treeUri, folderName)
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -163,11 +211,15 @@ fun CameraScreen(
         }
     }
 
-    BackHandler(enabled = uiState.activeTray != ActiveDialTray.NONE || isHoldSwitcherExpanded) {
-        if (isHoldSwitcherExpanded) {
-            isHoldSwitcherExpanded = false
-        } else {
-            viewModel.closeTray()
+    BackHandler(
+        enabled = uiState.activeTray != ActiveDialTray.NONE ||
+            isHoldSwitcherExpanded ||
+            activeOverlay != ActiveSheetOverlay.NONE,
+    ) {
+        when {
+            isHoldSwitcherExpanded -> isHoldSwitcherExpanded = false
+            activeOverlay != ActiveSheetOverlay.NONE -> activeOverlay = ActiveSheetOverlay.NONE
+            else -> viewModel.closeTray()
         }
     }
 
@@ -184,23 +236,81 @@ fun CameraScreen(
 
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
-    // Only rebind camera session on structural pipeline changes or screen orientation changes
     val s = uiState.settings
     val isPhotoMode = s.captureMode == CaptureMode.PHOTO_RAW
+    val isWebcamMode = s.captureMode == CaptureMode.WEBCAM
+
+    // Notice configuration.orientation is NOT a bindCamera key — rotating updates targetRotation in-place
+    // so the camera stream & active recording never tear down or crash!
     LaunchedEffect(
         previewViewRef,
         uiState.hasCameraPermission,
         s.lensFacingBack,
+        s.selectedCameraId,
+        s.dualCameraEnabled,
+        s.dualLayout,
         isPhotoMode,
+        isWebcamMode,
         s.resolution,
         s.bitrateTier,
         s.cinemaFps,
         s.hdr10BitEnabled,
         s.stabilizationEnabled,
-        configuration.orientation,
     ) {
         previewViewRef?.let { pv ->
             viewModel.bindCamera(lifecycleOwner, pv)
+        }
+    }
+
+    // Re-attach PreviewView when returning from WebcamStudio or background (skip initial ON_RESUME duplicate)
+    DisposableEffect(lifecycleOwner, previewViewRef, uiState.hasCameraPermission) {
+        var wasPaused = false
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> wasPaused = true
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    if (wasPaused && uiState.hasCameraPermission) {
+                        wasPaused = false
+                        previewViewRef?.let { pv ->
+                            viewModel.bindCamera(lifecycleOwner, pv)
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Update CameraX targetRotation smoothly in-place when configuration/display rotates
+    LaunchedEffect(configuration.orientation, previewViewRef) {
+        val rot = previewViewRef?.display?.rotation ?: if (configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
+            Surface.ROTATION_90
+        } else {
+            Surface.ROTATION_0
+        }
+        viewModel.updateDisplayRotation(rot)
+    }
+
+    DisposableEffect(context, previewViewRef) {
+        var lastDisplayRot = previewViewRef?.display?.rotation ?: -1
+        val listener = object : OrientationEventListener(context) {
+            override fun onOrientationChanged(orientation: Int) {
+                val curRot = previewViewRef?.display?.rotation ?: return
+                if (curRot != lastDisplayRot) {
+                    lastDisplayRot = curRot
+                    viewModel.updateDisplayRotation(curRot)
+                }
+            }
+        }
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+        }
+        onDispose {
+            listener.disable()
         }
     }
 
@@ -222,6 +332,11 @@ fun CameraScreen(
         }
     }
 
+    val openOverlay: (ActiveSheetOverlay) -> Unit = { target ->
+        viewModel.closeTray()
+        activeOverlay = if (activeOverlay == target) ActiveSheetOverlay.NONE else target
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -239,6 +354,7 @@ fun CameraScreen(
                         setOnTouchListener { v, event ->
                             if (event.action == MotionEvent.ACTION_UP && width > 0 && height > 0) {
                                 isHoldSwitcherExpanded = false
+                                activeOverlay = ActiveSheetOverlay.NONE
                                 viewModel.tapToFocus(
                                     x = event.x,
                                     y = event.y,
@@ -271,6 +387,7 @@ fun CameraScreen(
                 telemetry = uiState.telemetry,
                 focusReticleNormalized = uiState.focusReticleNormalized,
                 isPortraitHoldYoutube = s.captureMode == CaptureMode.YT_PORTRAIT && !isLandscape,
+                displayRotation = previewViewRef?.display?.rotation ?: if (isLandscape) Surface.ROTATION_90 else Surface.ROTATION_0,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -285,6 +402,14 @@ fun CameraScreen(
                 viewModel = viewModel,
                 onOpenLibrary = onOpenLibrary,
                 onOpenWebcamStudio = onOpenWebcamStudio,
+                onOpenAspectDropdown = { openOverlay(ActiveSheetOverlay.ASPECT_DROPDOWN) },
+                onOpenCameraPicker = { openOverlay(ActiveSheetOverlay.CAMERA_DUAL_PICKER) },
+                onOpenAudioDevices = {
+                    if (!uiState.hasAudioPermission) {
+                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                    openOverlay(ActiveSheetOverlay.AUDIO_DEVICES)
+                },
             )
         } else {
             TransparentPortraitOverlay(
@@ -295,10 +420,67 @@ fun CameraScreen(
                 viewModel = viewModel,
                 onOpenLibrary = onOpenLibrary,
                 onOpenWebcamStudio = onOpenWebcamStudio,
+                onOpenAspectDropdown = { openOverlay(ActiveSheetOverlay.ASPECT_DROPDOWN) },
+                onOpenCameraPicker = { openOverlay(ActiveSheetOverlay.CAMERA_DUAL_PICKER) },
+                onOpenAudioDevices = {
+                    if (!uiState.hasAudioPermission) {
+                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                    openOverlay(ActiveSheetOverlay.AUDIO_DEVICES)
+                },
             )
         }
 
-        // 3. ACTIVE TRAY MODAL (Shutter/EV, ISO/Kelvin, Color Grading, Full Cinema Menu)
+        // 3. TOP-ANCHORED DROPDOWNS (Aspect Ratio Dropdown, Camera/Dual Picker, Audio Input Picker)
+        AnimatedVisibility(
+            visible = activeOverlay != ActiveSheetOverlay.NONE,
+            enter = fadeIn() + slideInVertically { -it / 4 },
+            exit = fadeOut() + slideOutVertically { -it / 4 },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .widthIn(max = 560.dp)
+                .padding(horizontal = 12.dp, vertical = 56.dp),
+        ) {
+            when (activeOverlay) {
+                ActiveSheetOverlay.ASPECT_DROPDOWN -> {
+                    AspectRatioDropdownSheet(
+                        settings = uiState.settings,
+                        onSelectAspect = viewModel::setAspectFrame,
+                        onApplyCustomAspect = viewModel::setCustomAspectRatio,
+                        onDismiss = { activeOverlay = ActiveSheetOverlay.NONE },
+                    )
+                }
+                ActiveSheetOverlay.CAMERA_DUAL_PICKER -> {
+                    CameraAndDualLayoutSheet(
+                        settings = uiState.settings,
+                        capabilities = uiState.capabilities,
+                        onSelectSingleLens = viewModel::selectSingleCameraLens,
+                        onQuickFlip = viewModel::switchLens,
+                        onToggleDualCamera = viewModel::setDualCameraEnabled,
+                        onSelectDualLayout = viewModel::setDualLayout,
+                        onDismiss = { activeOverlay = ActiveSheetOverlay.NONE },
+                    )
+                }
+                ActiveSheetOverlay.AUDIO_DEVICES -> {
+                    AudioDeviceQuickSheet(
+                        settings = uiState.settings,
+                        hasAudioPermission = uiState.hasAudioPermission,
+                        audioDevices = audioDevices,
+                        onRequestAudioPermission = {
+                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        onToggleAudioCapture = viewModel::toggleAudioCapture,
+                        onSelectAudioDevice = viewModel::selectAudioDevice,
+                        onRefreshDevices = viewModel::refreshAudioDevices,
+                        onDismiss = { activeOverlay = ActiveSheetOverlay.NONE },
+                    )
+                }
+                ActiveSheetOverlay.NONE -> Unit
+            }
+        }
+
+        // 4. ACTIVE TRAY MODAL (Shutter/EV, ISO/Kelvin, Color Grading, Full Cinema Menu)
         AnimatedVisibility(
             visible = uiState.activeTray != ActiveDialTray.NONE,
             enter = fadeIn() + slideInVertically { it / 3 },
@@ -306,6 +488,7 @@ fun CameraScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
+                .widthIn(max = 560.dp)
                 .padding(horizontal = 12.dp, vertical = 12.dp),
         ) {
             when (uiState.activeTray) {
@@ -348,6 +531,8 @@ fun CameraScreen(
                     CinemaFullMenuPanel(
                         settings = uiState.settings,
                         capabilities = uiState.capabilities,
+                        hasAudioPermission = uiState.hasAudioPermission,
+                        audioDevices = audioDevices,
                         onResolution = viewModel::setResolution,
                         onBitrate = viewModel::setBitrateTier,
                         onFps = viewModel::setCinemaFps,
@@ -356,12 +541,24 @@ fun CameraScreen(
                         onToggleLowLight = viewModel::toggleLowLightBoost,
                         onToggleAiBlur = viewModel::toggleAiBlur,
                         onAiBlurStrength = viewModel::setAiBlurStrength,
+                        onToggleAutoProcessPortrait = viewModel::toggleAutoProcessPortraitVideo,
                         onToggleFaceDetection = viewModel::toggleFaceDetection,
                         onToggleHdr10 = viewModel::toggleHdr10Bit,
                         onToggleFocusPeaking = viewModel::toggleFocusPeaking,
                         onToggleZebra = viewModel::toggleZebra,
                         onToggleGrid = viewModel::toggleGrid,
                         onToggleHistogram = viewModel::toggleHistogram,
+                        onRequestAudioPermission = {
+                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        onToggleAudioCapture = viewModel::toggleAudioCapture,
+                        onSelectAudioDevice = viewModel::selectAudioDevice,
+                        onRefreshAudioDevices = viewModel::refreshAudioDevices,
+                        onPickStorageFolder = { folderPickerLauncher.launch(null) },
+                        onResetDefaultStorage = {
+                            viewModel.setCustomStorageFolder(null, "Default (Movies/Shooter)")
+                        },
+                        onOpenCameraPicker = { openOverlay(ActiveSheetOverlay.CAMERA_DUAL_PICKER) },
                         onClose = viewModel::closeTray,
                     )
                 }
@@ -369,9 +566,78 @@ fun CameraScreen(
             }
         }
 
-        // 4. TRANSIENT STATUS PILL
+        // 5. POST-RECORDING PORTRAIT PROCESSING HUD
         AnimatedVisibility(
-            visible = uiState.statusBanner != null,
+            visible = uiState.postProcessing.isProcessing,
+            enter = fadeIn() + slideInVertically { -it / 3 },
+            exit = fadeOut() + slideOutVertically { -it / 3 },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .widthIn(max = 380.dp)
+                .padding(top = 60.dp, start = 16.dp, end = 16.dp),
+        ) {
+            val proc = uiState.postProcessing
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("portrait_processing_card")
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(ChassisSurface.copy(alpha = 0.94f))
+                    .border(1.dp, TallyOrange.copy(alpha = 0.8f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "RENDERING PORTRAIT VIDEO · ${(proc.progress * 100f).roundToInt()}%",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TallyOrange,
+                        )
+                        Text(
+                            text = proc.statusText.ifBlank { "Processing frames..." },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TitaniumWhite,
+                            maxLines = 1,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .testTag("cancel_portrait_processing_button")
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(CinemaRed.copy(alpha = 0.2f))
+                            .border(1.dp, CinemaRed.copy(alpha = 0.8f), RoundedCornerShape(999.dp))
+                            .clickable { viewModel.cancelPortraitVideoProcessing() }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CinemaRed,
+                        )
+                    }
+                }
+                LinearProgressIndicator(
+                    progress = { proc.progress.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = TallyOrange,
+                    trackColor = GlassHudFill,
+                )
+            }
+        }
+
+        // 6. TRANSIENT STATUS PILL
+        AnimatedVisibility(
+            visible = uiState.statusBanner != null && !uiState.postProcessing.isProcessing,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -395,20 +661,54 @@ fun CameraScreen(
     }
 }
 
+@Composable
+private fun VideoAwareGalleryThumbnail(
+    uri: Uri?,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    if (uri != null) {
+        val request = remember(uri) {
+            ImageRequest.Builder(context)
+                .data(uri)
+                .videoFrameMillis(500L)
+                .crossfade(true)
+                .build()
+        }
+        AsyncImage(
+            model = request,
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Crop,
+            modifier = modifier.fillMaxSize(),
+        )
+    } else {
+        Icon(
+            imageVector = Icons.Rounded.PhotoLibrary,
+            contentDescription = contentDescription,
+            tint = TitaniumWhite,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
 /**
- * Transparent Top Bar housing Official Shooter Icon + Shot Mode Switcher + Webcam + Settings.
+ * Transparent Top Bar housing Shot Mode Switcher + YT Aspect Ratio Dropdown + Mic + Webcam + Settings.
  */
 @Composable
 private fun TransparentTopBar(
     uiState: ShooterUiState,
     webcamStatus: WebcamServerStatus,
     onSelectMode: (CaptureMode) -> Unit,
+    onOpenAspectDropdown: () -> Unit,
+    onOpenAudioDevices: () -> Unit,
     onOpenWebcamStudio: () -> Unit,
     onOpenCinemaMenu: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val s = uiState.settings
     val rec = uiState.recording
+    val audioHealthy = uiState.hasAudioPermission && s.audioCaptureEnabled
 
     Row(
         modifier = modifier
@@ -418,12 +718,8 @@ private fun TransparentTopBar(
             .border(1.dp, GlassHudBorder, RoundedCornerShape(16.dp))
             .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        ShooterLogoMark(
-            size = 28.dp,
-            isRecording = rec.isRecording,
-        )
 
         if (rec.isRecording) {
             Row(
@@ -456,7 +752,7 @@ private fun TransparentTopBar(
                 )
             }
         } else {
-            // Shot Settings / Mode Pills directly in the transparent top bar (no bottom clipping!)
+            // Shot Settings / Mode Pills + Interactive YT Aspect Ratio Dropdown
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -466,32 +762,88 @@ private fun TransparentTopBar(
             ) {
                 CaptureMode.entries.forEach { mode ->
                     val active = mode == s.captureMode
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (active) TallyOrange.copy(alpha = 0.28f) else Color.Transparent)
-                            .border(
-                                1.dp,
-                                if (active) TallyOrange else GlassHudBorder,
-                                RoundedCornerShape(999.dp),
+                    if (mode == CaptureMode.YT_PORTRAIT) {
+                        val ratioLabel = s.activeAspectLabel()
+                        Row(
+                            modifier = Modifier
+                                .testTag("aspect_ratio_dropdown_button")
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (active) TallyOrange.copy(alpha = 0.28f) else Color.Transparent)
+                                .border(
+                                    1.dp,
+                                    if (active) TallyOrange else GlassHudBorder,
+                                    RoundedCornerShape(999.dp),
+                                )
+                                .clickable {
+                                    if (!active) onSelectMode(CaptureMode.YT_PORTRAIT)
+                                    onOpenAspectDropdown()
+                                }
+                                .padding(start = 9.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "YT $ratioLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (active) TitaniumWhite else SlateSilver,
                             )
-                            .clickable { onSelectMode(mode) }
-                            .padding(horizontal = 9.dp, vertical = 5.dp),
-                    ) {
-                        Text(
-                            text = mode.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (active) TitaniumWhite else SlateSilver,
-                        )
+                            Icon(
+                                imageVector = Icons.Rounded.ArrowDropDown,
+                                contentDescription = stringResource(R.string.cd_aspect_dropdown),
+                                tint = if (active) TallyOrange else SlateSilver,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (active) TallyOrange.copy(alpha = 0.28f) else Color.Transparent)
+                                .border(
+                                    1.dp,
+                                    if (active) TallyOrange else GlassHudBorder,
+                                    RoundedCornerShape(999.dp),
+                                )
+                                .clickable { onSelectMode(mode) }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = mode.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (active) TitaniumWhite else SlateSilver,
+                            )
+                        }
                     }
                 }
             }
         }
 
+        // Microphone status & device quick picker
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .testTag("mic_device_button")
+                .clip(CircleShape)
+                .background(if (audioHealthy) LevelGreen.copy(alpha = 0.18f) else CinemaRed.copy(alpha = 0.22f))
+                .border(
+                    1.dp,
+                    if (audioHealthy) LevelGreen else CinemaRed,
+                    CircleShape,
+                )
+                .clickable(onClick = onOpenAudioDevices),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (audioHealthy) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                contentDescription = stringResource(R.string.cd_audio_device),
+                tint = if (audioHealthy) LevelGreen else CinemaRed,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+
         // Webcam Link icon
         Box(
             modifier = Modifier
-                .size(32.dp)
+                .size(30.dp)
                 .clip(CircleShape)
                 .background(if (webcamStatus.isRunning) LevelGreen.copy(alpha = 0.22f) else GlassHudFill)
                 .border(
@@ -506,14 +858,14 @@ private fun TransparentTopBar(
                 imageVector = Icons.Rounded.CastConnected,
                 contentDescription = stringResource(R.string.cd_webcam_link),
                 tint = if (webcamStatus.isRunning) LevelGreen else TitaniumWhite,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(15.dp),
             )
         }
 
         // Cinema Rig Menu / Settings icon
         Box(
             modifier = Modifier
-                .size(32.dp)
+                .size(30.dp)
                 .testTag("cinema_menu_button")
                 .clip(CircleShape)
                 .background(GlassHudFill)
@@ -525,7 +877,90 @@ private fun TransparentTopBar(
                 imageVector = Icons.Rounded.Tune,
                 contentDescription = stringResource(R.string.cd_settings),
                 tint = TitaniumWhite,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(15.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ClickableAudioVuChip(
+    uiState: ShooterUiState,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val audioActive = uiState.hasAudioPermission && uiState.settings.audioCaptureEnabled
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(GlassHudFill)
+            .border(
+                1.dp,
+                if (audioActive) GlassHudBorder else CinemaRed.copy(alpha = 0.7f),
+                RoundedCornerShape(8.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(
+            imageVector = if (audioActive) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+            contentDescription = stringResource(R.string.cd_audio_device),
+            tint = if (audioActive) LevelGreen else CinemaRed,
+            modifier = Modifier.size(13.dp),
+        )
+        DualAudioVuMeters(
+            ch1 = if (audioActive) uiState.telemetry.audioLevelCh1 else 0f,
+            ch2 = if (audioActive) uiState.telemetry.audioLevelCh2 else 0f,
+        )
+    }
+}
+
+@Composable
+private fun CameraLensPickerButton(
+    uiState: ShooterUiState,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val s = uiState.settings
+    val badge = when {
+        s.dualCameraEnabled -> s.dualLayout.label.take(4).uppercase()
+        !s.lensFacingBack -> "SELF"
+        else -> {
+            uiState.capabilities.availableLenses
+                .firstOrNull { it.id == s.selectedCameraId }
+                ?.badge
+                ?.substringBefore(" ")
+                ?: "1x"
+        }
+    }
+    Box(
+        modifier = modifier
+            .size(38.dp)
+            .testTag("switch_lens_button")
+            .clip(CircleShape)
+            .background(if (s.dualCameraEnabled) PeakingCyan.copy(alpha = 0.2f) else GlassHudFill)
+            .border(
+                1.dp,
+                if (s.dualCameraEnabled) PeakingCyan else GlassHudBorder,
+                CircleShape,
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(
+                imageVector = Icons.Rounded.Cameraswitch,
+                contentDescription = stringResource(R.string.cd_camera_picker),
+                tint = if (s.dualCameraEnabled) PeakingCyan else TitaniumWhite,
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = badge,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (s.dualCameraEnabled) PeakingCyan else SlateSilver,
+                maxLines = 1,
             )
         }
     }
@@ -540,6 +975,9 @@ private fun TransparentPortraitOverlay(
     viewModel: ShooterViewModel,
     onOpenLibrary: () -> Unit,
     onOpenWebcamStudio: () -> Unit,
+    onOpenAspectDropdown: () -> Unit,
+    onOpenCameraPicker: () -> Unit,
+    onOpenAudioDevices: () -> Unit,
 ) {
     val s = uiState.settings
     val rec = uiState.recording
@@ -551,17 +989,18 @@ private fun TransparentPortraitOverlay(
             .navigationBarsPadding()
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
-        // Transparent Top Bar with Official Icon + Shot Modes
         TransparentTopBar(
             uiState = uiState,
             webcamStatus = webcamStatus,
             onSelectMode = viewModel::setCaptureMode,
+            onOpenAspectDropdown = onOpenAspectDropdown,
+            onOpenAudioDevices = onOpenAudioDevices,
             onOpenWebcamStudio = onOpenWebcamStudio,
             onOpenCinemaMenu = { viewModel.selectTray(ActiveDialTray.CINEMA_MENU) },
             modifier = Modifier.align(Alignment.TopCenter),
         )
 
-        // Histogram + Shot Telemetry Pill (Top-Left below top bar)
+        // Histogram + Always-visible Live Clickable Audio VU Meters (Top-Left below top bar)
         if (!s.cleanHudMode) {
             Column(
                 modifier = Modifier
@@ -572,17 +1011,10 @@ private fun TransparentPortraitOverlay(
                 if (s.histogramEnabled) {
                     LiveHistogramWidget(bins = uiState.telemetry.histogramBins)
                 }
-                if (rec.isRecording) {
-                    DualAudioVuMeters(
-                        ch1 = uiState.telemetry.audioLevelCh1,
-                        ch2 = uiState.telemetry.audioLevelCh2,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(GlassHudFill)
-                            .border(1.dp, GlassHudBorder, RoundedCornerShape(8.dp))
-                            .padding(6.dp),
-                    )
-                }
+                ClickableAudioVuChip(
+                    uiState = uiState,
+                    onClick = onOpenAudioDevices,
+                )
             }
         }
 
@@ -624,7 +1056,7 @@ private fun TransparentPortraitOverlay(
             )
         }
 
-        // Transparent Bottom Controls Deck (Zero Clipping, No Mode Strip)
+        // Transparent Bottom Controls Deck
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -632,7 +1064,6 @@ private fun TransparentPortraitOverlay(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // Hold-to-Switch Expanded Control Strip (shows when Unified Hub is held ~1s)
             AnimatedVisibility(
                 visible = isHoldSwitcherExpanded,
                 enter = fadeIn() + slideInVertically { it / 2 },
@@ -648,7 +1079,6 @@ private fun TransparentPortraitOverlay(
                 )
             }
 
-            // Focus Ruler + Circular AF/MF Button
             if (!s.cleanHudMode) {
                 FocusRulerBar(
                     focusNormalized = s.manualFocusNormalized,
@@ -660,7 +1090,6 @@ private fun TransparentPortraitOverlay(
                 )
             }
 
-            // Transparent Frosted Control Deck (Unified Hub + Shutter + M/S/I + Telemetry + Gallery/Switch)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -671,14 +1100,13 @@ private fun TransparentPortraitOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                // Left Cluster: Gallery + Unified Hold-to-Switch Control Hub
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(38.dp)
                             .testTag("gallery_button")
                             .clip(CircleShape)
                             .background(GlassHudFill)
@@ -686,21 +1114,10 @@ private fun TransparentPortraitOverlay(
                             .clickable(onClick = onOpenLibrary),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (uiState.lastCapturedUri != null) {
-                            AsyncImage(
-                                model = uiState.lastCapturedUri,
-                                contentDescription = stringResource(R.string.cd_gallery),
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.PhotoLibrary,
-                                contentDescription = stringResource(R.string.cd_gallery),
-                                tint = TitaniumWhite,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+                        VideoAwareGalleryThumbnail(
+                            uri = uiState.lastCapturedUri,
+                            contentDescription = stringResource(R.string.cd_gallery),
+                        )
                     }
 
                     UnifiedHoldControlHub(
@@ -715,7 +1132,6 @@ private fun TransparentPortraitOverlay(
                     )
                 }
 
-                // Center: Tactile Cinema Record / Shutter Button
                 CinemaShutterButton(
                     isPhotoMode = s.captureMode == CaptureMode.PHOTO_RAW,
                     isRecording = rec.isRecording,
@@ -723,7 +1139,6 @@ private fun TransparentPortraitOverlay(
                     size = 64.dp,
                 )
 
-                // Right Cluster: M/S/I + SS/EV/ISO + Lens Flip
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -761,23 +1176,10 @@ private fun TransparentPortraitOverlay(
                         }
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .testTag("switch_lens_button")
-                            .clip(CircleShape)
-                            .background(GlassHudFill)
-                            .border(1.dp, GlassHudBorder, CircleShape)
-                            .clickable(onClick = viewModel::switchLens),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Cameraswitch,
-                            contentDescription = stringResource(R.string.cd_switch_camera),
-                            tint = TitaniumWhite,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
+                    CameraLensPickerButton(
+                        uiState = uiState,
+                        onClick = onOpenCameraPicker,
+                    )
                 }
             }
         }
@@ -785,7 +1187,7 @@ private fun TransparentPortraitOverlay(
 }
 
 /**
- * Full-Screen Transparent Landscape Cinema Console (Auto-rotates cleanly, zero clipping).
+ * Full-Screen Transparent Landscape Cinema Console (Auto-rotates smoothly, full feature parity, zero clipping).
  */
 @Composable
 private fun TransparentLandscapeOverlay(
@@ -796,6 +1198,9 @@ private fun TransparentLandscapeOverlay(
     viewModel: ShooterViewModel,
     onOpenLibrary: () -> Unit,
     onOpenWebcamStudio: () -> Unit,
+    onOpenAspectDropdown: () -> Unit,
+    onOpenCameraPicker: () -> Unit,
+    onOpenAudioDevices: () -> Unit,
 ) {
     val s = uiState.settings
     val caps = uiState.capabilities
@@ -805,13 +1210,14 @@ private fun TransparentLandscapeOverlay(
         modifier = Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
-        // Transparent Top Bar spanning left/center area
         TransparentTopBar(
             uiState = uiState,
             webcamStatus = webcamStatus,
             onSelectMode = viewModel::setCaptureMode,
+            onOpenAspectDropdown = onOpenAspectDropdown,
+            onOpenAudioDevices = onOpenAudioDevices,
             onOpenWebcamStudio = onOpenWebcamStudio,
             onOpenCinemaMenu = { viewModel.selectTray(ActiveDialTray.CINEMA_MENU) },
             modifier = Modifier
@@ -820,11 +1226,12 @@ private fun TransparentLandscapeOverlay(
                 .padding(end = 158.dp),
         )
 
-        // Bottom-Left Transparent Telemetry & Scopes Strip
+        // Bottom-Left Transparent Telemetry, Histogram, Clickable VU & Focus Ruler
         if (!s.cleanHudMode) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
+                    .fillMaxWidth()
                     .padding(end = 158.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -835,32 +1242,36 @@ private fun TransparentLandscapeOverlay(
                     if (s.histogramEnabled) {
                         LiveHistogramWidget(bins = uiState.telemetry.histogramBins)
                     }
-                    DualAudioVuMeters(
-                        ch1 = uiState.telemetry.audioLevelCh1,
-                        ch2 = uiState.telemetry.audioLevelCh2,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(GlassHudFill)
-                            .border(1.dp, GlassHudBorder, RoundedCornerShape(8.dp))
-                            .padding(6.dp),
+                    ClickableAudioVuChip(
+                        uiState = uiState,
+                        onClick = onOpenAudioDevices,
                     )
                 }
 
-                // Translucent Blackmagic Telemetry Bar
+                FocusRulerBar(
+                    focusNormalized = s.manualFocusNormalized,
+                    isManualFocus = s.focusMode == FocusMode.MF,
+                    onFocusChange = viewModel::setManualFocus,
+                    onToggleAfMf = {
+                        viewModel.setFocusMode(if (s.focusMode == FocusMode.MF) FocusMode.AF_C else FocusMode.MF)
+                    },
+                )
+
                 Row(
                     modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
                         .clip(RoundedCornerShape(14.dp))
                         .background(GlassHudSoft)
                         .border(1.dp, GlassHudBorder, RoundedCornerShape(14.dp))
                         .padding(horizontal = 10.dp, vertical = 5.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     TelemetryReadoutCell(
                         value = "${(caps.focalLengthMm * s.zoomRatio).roundToInt()}mm",
                         label = "LENS",
                         highlighted = false,
-                        onClick = {},
+                        onClick = onOpenCameraPicker,
                     )
                     TelemetryReadoutCell(
                         value = "${s.iso}",
@@ -871,6 +1282,12 @@ private fun TransparentLandscapeOverlay(
                     TelemetryReadoutCell(
                         value = if (s.useShutterAngle) s.shutterAngle.label else ColorGradingEngine.formatShutterSpeed(s.shutterSpeedNs),
                         label = "SS",
+                        highlighted = uiState.activeTray == ActiveDialTray.SHUTTER_EV,
+                        onClick = { viewModel.selectTray(ActiveDialTray.SHUTTER_EV) },
+                    )
+                    TelemetryReadoutCell(
+                        value = String.format("%+.1f", s.evIndex * caps.evStep),
+                        label = "EV",
                         highlighted = uiState.activeTray == ActiveDialTray.SHUTTER_EV,
                         onClick = { viewModel.selectTray(ActiveDialTray.SHUTTER_EV) },
                     )
@@ -915,18 +1332,18 @@ private fun TransparentLandscapeOverlay(
             )
         }
 
-        // Right Transparent Vertical Thumb Rail (Scrollable so zero clipping on any landscape height!)
+        // Right Transparent Vertical Thumb Rail (Scrollable so zero clipping on any landscape height)
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .width(146.dp)
+                .width(148.dp)
                 .fillMaxHeight()
                 .clip(RoundedCornerShape(20.dp))
                 .background(GlassHudSoft)
                 .border(1.dp, GlassHudBorder, RoundedCornerShape(20.dp))
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 8.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             ExposureModeSegmentedPill(
@@ -968,6 +1385,29 @@ private fun TransparentLandscapeOverlay(
                 onFlagClip = viewModel::flagCurrentMoment,
             )
 
+            // Quick Locks Row (AE-L & AI Blur parity in Landscape)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FloatingHudIconPill(
+                    icon = if (s.aeLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                    active = s.aeLocked,
+                    activeColor = AmberRing,
+                    contentDescription = stringResource(R.string.cd_ael_toggle),
+                    onClick = viewModel::toggleAeLock,
+                )
+                FloatingHudIconPill(
+                    icon = Icons.Rounded.BlurOn,
+                    active = s.aiBlurEnabled,
+                    activeColor = PeakingCyan,
+                    contentDescription = "Toggle AI background blur",
+                    onClick = viewModel::toggleAiBlur,
+                )
+            }
+
+            // Gallery Video Thumbnail & Camera/Dual Picker Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -976,35 +1416,22 @@ private fun TransparentLandscapeOverlay(
                 Box(
                     modifier = Modifier
                         .size(38.dp)
+                        .testTag("gallery_button")
                         .clip(CircleShape)
                         .background(GlassHudFill)
                         .border(1.dp, GlassHudBorder, CircleShape)
                         .clickable(onClick = onOpenLibrary),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PhotoLibrary,
+                    VideoAwareGalleryThumbnail(
+                        uri = uiState.lastCapturedUri,
                         contentDescription = stringResource(R.string.cd_gallery),
-                        tint = TitaniumWhite,
-                        modifier = Modifier.size(18.dp),
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(GlassHudFill)
-                        .border(1.dp, GlassHudBorder, CircleShape)
-                        .clickable(onClick = viewModel::switchLens),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Cameraswitch,
-                        contentDescription = stringResource(R.string.cd_switch_camera),
-                        tint = TitaniumWhite,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
+                CameraLensPickerButton(
+                    uiState = uiState,
+                    onClick = onOpenCameraPicker,
+                )
             }
         }
     }
@@ -1021,7 +1448,7 @@ private fun FloatingHudIconPill(
     Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
-            .size(40.dp)
+            .size(38.dp)
             .clip(CircleShape)
             .background(if (active) activeColor.copy(alpha = 0.25f) else GlassHudFill)
             .border(1.dp, if (active) activeColor else GlassHudBorder, CircleShape)

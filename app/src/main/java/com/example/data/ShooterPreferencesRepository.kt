@@ -13,6 +13,7 @@ import com.example.camera.AspectRatioFrame
 import com.example.camera.CinemaFps
 import com.example.camera.ColorGradingSettings
 import com.example.camera.ColorProfile
+import com.example.camera.DualCameraLayout
 import com.example.camera.ManualCameraSettings
 import com.example.camera.ShutterAngle
 import com.example.camera.VideoBitrateTier
@@ -30,6 +31,9 @@ class ShooterPreferencesRepository(private val context: Context) {
         val FPS = stringPreferencesKey("fps")
         val SHUTTER_ANGLE = stringPreferencesKey("shutter_angle")
         val ASPECT_FRAME = stringPreferencesKey("aspect_frame")
+        val CUSTOM_ASPECT_W = intPreferencesKey("custom_aspect_w")
+        val CUSTOM_ASPECT_H = intPreferencesKey("custom_aspect_h")
+        val DUAL_LAYOUT = stringPreferencesKey("dual_layout")
         val COLOR_PROFILE = stringPreferencesKey("color_profile")
         val CONTRAST = floatPreferencesKey("contrast")
         val SATURATION = floatPreferencesKey("saturation")
@@ -42,6 +46,9 @@ class ShooterPreferencesRepository(private val context: Context) {
         val ZEBRA_ENABLED = booleanPreferencesKey("zebra_enabled")
         val AI_BLUR_ENABLED = booleanPreferencesKey("ai_blur_enabled")
         val FACE_DETECTION_ENABLED = booleanPreferencesKey("face_detection_enabled")
+        val AUDIO_CAPTURE_ENABLED = booleanPreferencesKey("audio_capture_enabled")
+        val CUSTOM_STORAGE_URI = stringPreferencesKey("custom_storage_uri")
+        val CUSTOM_STORAGE_LABEL = stringPreferencesKey("custom_storage_label")
         val WEBCAM_PORT = intPreferencesKey("webcam_port")
     }
 
@@ -56,6 +63,8 @@ class ShooterPreferencesRepository(private val context: Context) {
             .getOrDefault(ShutterAngle.ANGLE_180)
         val frame = runCatching { AspectRatioFrame.valueOf(prefs[Keys.ASPECT_FRAME] ?: "") }
             .getOrDefault(AspectRatioFrame.RATIO_FULL)
+        val dualLayout = runCatching { DualCameraLayout.valueOf(prefs[Keys.DUAL_LAYOUT] ?: "") }
+            .getOrDefault(DualCameraLayout.PIP)
         val profile = runCatching { ColorProfile.valueOf(prefs[Keys.COLOR_PROFILE] ?: "") }
             .getOrDefault(ColorProfile.REC_709)
 
@@ -65,6 +74,9 @@ class ShooterPreferencesRepository(private val context: Context) {
             cinemaFps = fps,
             shutterAngle = angle,
             aspectFrame = frame,
+            customAspectWidth = (prefs[Keys.CUSTOM_ASPECT_W] ?: 21).coerceIn(1, 99),
+            customAspectHeight = (prefs[Keys.CUSTOM_ASPECT_H] ?: 9).coerceIn(1, 99),
+            dualLayout = dualLayout,
             gridOverlayEnabled = prefs[Keys.GRID_ENABLED] ?: true,
             histogramEnabled = prefs[Keys.HISTOGRAM_ENABLED] ?: true,
             stabilizationEnabled = prefs[Keys.STABILIZATION_ENABLED] ?: true,
@@ -72,6 +84,9 @@ class ShooterPreferencesRepository(private val context: Context) {
             zebraEnabled = prefs[Keys.ZEBRA_ENABLED] ?: false,
             aiBlurEnabled = prefs[Keys.AI_BLUR_ENABLED] ?: false,
             faceDetectionEnabled = prefs[Keys.FACE_DETECTION_ENABLED] ?: true,
+            audioCaptureEnabled = prefs[Keys.AUDIO_CAPTURE_ENABLED] ?: true,
+            customStorageTreeUri = prefs[Keys.CUSTOM_STORAGE_URI],
+            customStorageLabel = prefs[Keys.CUSTOM_STORAGE_LABEL] ?: "Default (Movies/Shooter)",
             grading = ColorGradingSettings(
                 profile = profile,
                 contrast = prefs[Keys.CONTRAST] ?: 1.0f,
@@ -93,6 +108,9 @@ class ShooterPreferencesRepository(private val context: Context) {
             prefs[Keys.FPS] = settings.cinemaFps.name
             prefs[Keys.SHUTTER_ANGLE] = settings.shutterAngle.name
             prefs[Keys.ASPECT_FRAME] = settings.aspectFrame.name
+            prefs[Keys.CUSTOM_ASPECT_W] = settings.customAspectWidth
+            prefs[Keys.CUSTOM_ASPECT_H] = settings.customAspectHeight
+            prefs[Keys.DUAL_LAYOUT] = settings.dualLayout.name
             prefs[Keys.COLOR_PROFILE] = settings.grading.profile.name
             prefs[Keys.CONTRAST] = settings.grading.contrast
             prefs[Keys.SATURATION] = settings.grading.saturation
@@ -105,6 +123,13 @@ class ShooterPreferencesRepository(private val context: Context) {
             prefs[Keys.ZEBRA_ENABLED] = settings.zebraEnabled
             prefs[Keys.AI_BLUR_ENABLED] = settings.aiBlurEnabled
             prefs[Keys.FACE_DETECTION_ENABLED] = settings.faceDetectionEnabled
+            prefs[Keys.AUDIO_CAPTURE_ENABLED] = settings.audioCaptureEnabled
+            if (settings.customStorageTreeUri != null) {
+                prefs[Keys.CUSTOM_STORAGE_URI] = settings.customStorageTreeUri
+            } else {
+                prefs.remove(Keys.CUSTOM_STORAGE_URI)
+            }
+            prefs[Keys.CUSTOM_STORAGE_LABEL] = settings.customStorageLabel
         }
     }
 

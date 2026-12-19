@@ -67,4 +67,47 @@ class ExampleRobolectricTest {
         val ns = ColorGradingEngine.computeShutterFromAngle(24, ShutterAngle.ANGLE_180)
         assertTrue(ns in 20_000_000L..21_000_000L)
     }
+
+    @Test
+    fun customAspectRatio_computesCorrectFloatAndLabel() {
+        val custom = ManualCameraSettings(
+            aspectFrame = AspectRatioFrame.RATIO_CUSTOM,
+            customAspectWidth = 21,
+            customAspectHeight = 9,
+        )
+        assertEquals("21:9", custom.activeAspectLabel())
+        assertEquals(21f / 9f, custom.effectiveAspectRatioFloat(), 0.001f)
+    }
+
+    @Test
+    fun dualCameraLayoutsAndAudioDefaults_areConfigured() {
+        val defaults = ManualCameraSettings()
+        assertTrue(defaults.audioCaptureEnabled)
+        assertEquals(4, com.example.camera.DualCameraLayout.entries.size)
+        assertEquals("Default (Movies/Shooter)", defaults.customStorageLabel)
+    }
+
+    @Test
+    fun videoRecordingDefaults_prioritizeFastSmoothCaptureAndPortraitPostProcess() {
+        val defaults = ManualCameraSettings()
+        assertEquals(com.example.camera.VideoResolution.FHD_1080, defaults.resolution)
+        assertEquals(com.example.camera.CinemaFps.FPS_30, defaults.cinemaFps)
+        assertEquals(com.example.camera.VideoBitrateTier.HIGH, defaults.bitrateTier)
+        assertTrue(defaults.autoProcessPortraitVideo)
+        assertTrue(defaults.aiBlurStrength in 0.6f..0.85f)
+    }
+
+    @Test
+    fun bokehActiveModesAndPostProcessingState_areValid() {
+        assertEquals("", com.example.camera.BokehActiveMode.OFF.badge)
+        assertEquals("AI PERSON BOKEH", com.example.camera.BokehActiveMode.AI_PERSON.badge)
+        assertEquals("OPTICAL DOF BOKEH", com.example.camera.BokehActiveMode.OPTICAL_DOF.badge)
+        assertEquals("AI BOKEH...", com.example.camera.BokehActiveMode.WARMING.badge)
+
+        val idle = com.example.camera.PostProcessingState()
+        assertEquals(false, idle.isProcessing)
+        assertEquals(0f, idle.progress, 0.001f)
+        assertEquals(0, idle.currentFrame)
+        assertEquals(0, idle.totalFrames)
+    }
 }

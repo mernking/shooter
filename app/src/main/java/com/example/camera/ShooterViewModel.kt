@@ -13,6 +13,7 @@ import com.example.data.MediaLibraryRepository
 import com.example.data.ShooterPreferencesRepository
 import com.example.network.WebcamStreamServer
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 enum class ActiveDialTray {
@@ -44,6 +46,7 @@ data class ShooterUiState(
     val focusReticleNormalized: Pair<Float, Float>? = null,
     val hasCameraPermission: Boolean = false,
     val hasAudioPermission: Boolean = false,
+    val postProcessing: PostProcessingState = PostProcessingState(),
 )
 
 @OptIn(FlowPreview::class)
@@ -53,10 +56,13 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
     private val mediaRepo = MediaLibraryRepository(application)
     private val sensorManager = SensorTelemetryManager(application)
     private val aiProcessor = AiVisionProcessor()
+    private val audioInputManager = AudioInputManager(application)
     private val cameraController = DslrCameraController(application, mediaRepo, aiProcessor)
 
     private val _uiState = MutableStateFlow(ShooterUiState())
     val uiState: StateFlow<ShooterUiState> = _uiState.asStateFlow()
+
+    val audioInputDevices: StateFlow<List<AudioInputDeviceOption>> = audioInputManager.inputDevices
 
     private val _aiBlurBitmap = MutableStateFlow<Bitmap?>(null)
     val aiBlurBitmap: StateFlow<Bitmap?> = _aiBlurBitmap.asStateFlow()
@@ -64,6 +70,8 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
     private val pendingPrefsSave = MutableStateFlow<ManualCameraSettings?>(null)
     private var lastAutoFaceFocusMs = 0L
     private var lastFaceCenter = 0.5f to 0.5f
+    private var portraitJob: Job? = null
+    private val cancelPortraitFlag = AtomicBoolean(false)
 
     val webcamServer = WebcamStreamServer(
         mediaRepository = mediaRepo,
@@ -78,21 +86,39 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
 
     val frameAnalyzer = FrameAnalyzer(
         settingsProvider = { _uiState.value.settings },
+        focusCenterProvider = { _uiState.value.focusReticleNormalized ?: (0.5f to 0.45f) },
+        isRecordingProvider = { _uiState.value.recording.isRecording },
         shouldEmitJpeg = { webcamServer.hasActiveSubscribers() },
         aiProcessor = aiProcessor,
         onTelemetry = { result ->
+            val isBokehOnlyUpdate = result.histogramBins.isEmpty() && result.averageLuma < 0f
             _uiState.update { state ->
-                state.copy(
-                    telemetry = state.telemetry.copy(
-                        histogramBins = result.histogramBins,
-                        clippedHighlightPercent = result.clippedHighlightPercent,
-                        averageLuma = result.averageLuma,
-                        sharpnessScore = result.sharpnessScore,
-                        detectedFaces = result.detectedFaces,
+                if (isBokehOnlyUpdate) {
+                    state.copy(
+                        telemetry = state.telemetry.copy(
+                            bokehMode = if (state.settings.aiBlurEnabled) result.bokehMode else BokehActiveMode.OFF,
+                        )
                     )
-                )
+                } else {
+                    state.copy(
+                        telemetry = state.telemetry.copy(
+                            histogramBins = result.histogramBins,
+                            clippedHighlightPercent = result.clippedHighlightPercent,
+                            averageLuma = result.averageLuma,
+                            sharpnessScore = result.sharpnessScore,
+                            detectedFaces = result.detectedFaces,
+                            bokehMode = when {
+                                !state.settings.aiBlurEnabled -> BokehActiveMode.OFF
+                                result.bokehMode != BokehActiveMode.OFF -> result.bokehMode
+                                else -> state.telemetry.bokehMode
+                            },
+                        )
+                    )
+                }
             }
-            maybeAutoFocusPrimaryFace(result.detectedFaces)
+            if (!isBokehOnlyUpdate) {
+                maybeAutoFocusPrimaryFace(result.detectedFaces)
+            }
         },
         onAiBlurPreviewFrame = { bmp ->
             _aiBlurBitmap.value = bmp
@@ -106,9 +132,11 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val loaded = runCatching { prefsRepo.savedDefaults.first() }.getOrDefault(ManualCameraSettings())
             _uiState.update { it.copy(settings = loaded) }
+            if (loaded.aiBlurEnabled) {
+                aiProcessor.warmUp()
+            }
             refreshMediaLibrary()
         }
-        // Debounced disk persistence so dial scrubbing never blocks the main or camera pipeline
         viewModelScope.launch {
             pendingPrefsSave
                 .debounce(450L)
@@ -135,6 +163,21 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun restartPreRecordVuMonitor() {
+        val state = _uiState.value
+        if (state.recording.isRecording) return
+        audioInputManager.startLiveVuMonitor(
+            hasAudioPermission = state.hasAudioPermission,
+            audioCaptureEnabled = state.settings.audioCaptureEnabled,
+            selectedDeviceId = state.settings.selectedAudioDeviceId,
+        ) { ch1, ch2 ->
+            _uiState.update { cur ->
+                if (cur.recording.isRecording) cur
+                else cur.copy(telemetry = cur.telemetry.copy(audioLevelCh1 = ch1, audioLevelCh2 = ch2))
+            }
+        }
+    }
+
     private fun maybeAutoFocusPrimaryFace(faces: List<DetectedFaceBox>) {
         val s = _uiState.value.settings
         if (!s.faceDetectionEnabled || s.focusMode == FocusMode.MF || faces.isEmpty()) return
@@ -157,6 +200,8 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
                 hasAudioPermission = audioGranted,
             )
         }
+        audioInputManager.refreshDevices()
+        restartPreRecordVuMonitor()
     }
 
     fun bindCamera(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
@@ -179,6 +224,10 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun updateDisplayRotation(rotation: Int) {
+        cameraController.updateTargetRotation(rotation)
+    }
+
     fun tapToFocus(x: Float, y: Float, normX: Float, normY: Float) {
         _uiState.update {
             it.copy(
@@ -195,6 +244,9 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setCaptureMode(mode: CaptureMode) {
+        if (mode == CaptureMode.WEBCAM && !webcamServer.status.value.isRunning) {
+            webcamServer.start(8080)
+        }
         updateSettings { s ->
             when (mode) {
                 CaptureMode.YT_PORTRAIT -> s.copy(
@@ -212,15 +264,11 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
                         s.grading
                     },
                 )
-                CaptureMode.WEBCAM -> {
-                    if (!webcamServer.status.value.isRunning) {
-                        webcamServer.start(8080)
-                    }
-                    s.copy(
-                        captureMode = mode,
-                        aspectFrame = AspectRatioFrame.RATIO_16_9,
-                    )
-                }
+                CaptureMode.WEBCAM -> s.copy(
+                    captureMode = mode,
+                    dualCameraEnabled = false,
+                    aspectFrame = AspectRatioFrame.RATIO_16_9,
+                )
                 else -> s.copy(
                     captureMode = mode,
                     aspectFrame = if (s.aspectFrame == AspectRatioFrame.RATIO_16_9 && mode == CaptureMode.CINE) {
@@ -231,6 +279,102 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
+    }
+
+    fun selectSingleCameraLens(lens: CameraLensOption) {
+        updateSettings {
+            it.copy(
+                dualCameraEnabled = false,
+                lensFacingBack = lens.isBack,
+                selectedCameraId = lens.id,
+                zoomRatio = 1.0f,
+            )
+        }
+        postBanner("Camera: ${lens.label}")
+    }
+
+    fun setDualCameraEnabled(enabled: Boolean) {
+        val caps = _uiState.value.capabilities
+        if (enabled && !caps.supportsDualConcurrent) {
+            postBanner("Device hardware does not support concurrent dual sensors.")
+            return
+        }
+        updateSettings { s ->
+            if (enabled && s.captureMode == CaptureMode.PHOTO_RAW) {
+                s.copy(
+                    captureMode = CaptureMode.CINE,
+                    dualCameraEnabled = true,
+                    aiBlurEnabled = false,
+                )
+            } else {
+                s.copy(
+                    dualCameraEnabled = enabled,
+                    aiBlurEnabled = if (enabled) false else s.aiBlurEnabled,
+                )
+            }
+        }
+        if (enabled) {
+            postBanner("Dual Camera (${_uiState.value.settings.dualLayout.label}) active")
+        }
+    }
+
+    fun setDualLayout(layout: DualCameraLayout) {
+        updateSettings {
+            it.copy(
+                dualCameraEnabled = true,
+                dualLayout = layout,
+                aiBlurEnabled = false,
+                captureMode = if (it.captureMode == CaptureMode.PHOTO_RAW) CaptureMode.CINE else it.captureMode,
+            )
+        }
+        postBanner("Dual Layout: ${layout.label}")
+    }
+
+    fun setCustomAspectRatio(width: Int, height: Int) {
+        val w = width.coerceIn(1, 99)
+        val h = height.coerceIn(1, 99)
+        updateSettings {
+            it.copy(
+                aspectFrame = AspectRatioFrame.RATIO_CUSTOM,
+                customAspectWidth = w,
+                customAspectHeight = h,
+            )
+        }
+        postBanner("Custom Aspect Frame $w:$h")
+    }
+
+    fun selectAudioDevice(device: AudioInputDeviceOption) {
+        audioInputManager.applyPreferredRouting(device.id)
+        updateSettings {
+            it.copy(
+                audioCaptureEnabled = true,
+                selectedAudioDeviceId = device.id,
+            )
+        }
+        restartPreRecordVuMonitor()
+        postBanner("Mic: ${device.name}")
+    }
+
+    fun toggleAudioCapture() {
+        updateSettings { it.copy(audioCaptureEnabled = !it.audioCaptureEnabled) }
+        restartPreRecordVuMonitor()
+        val on = _uiState.value.settings.audioCaptureEnabled
+        postBanner(if (on) "Video Audio Capture ON" else "Video Audio Muted")
+    }
+
+    fun refreshAudioDevices() {
+        audioInputManager.refreshDevices()
+    }
+
+    fun setCustomStorageFolder(treeUri: Uri?, label: String) {
+        updateSettings {
+            it.copy(
+                customStorageTreeUri = treeUri?.toString(),
+                customStorageLabel = label,
+            )
+        }
+        refreshMediaLibrary()
+        postBanner("Save Location: $label")
     }
 
     fun setQuickSlot(slot: QuickControlSlot) {
@@ -304,7 +448,16 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
         s.copy(zoomRatio = zoom.coerceIn(caps.minZoom, caps.maxZoom))
     }
 
-    fun switchLens() = updateSettings { it.copy(lensFacingBack = !it.lensFacingBack, zoomRatio = 1.0f) }
+    fun switchLens() {
+        updateSettings {
+            it.copy(
+                dualCameraEnabled = false,
+                lensFacingBack = !it.lensFacingBack,
+                selectedCameraId = null,
+                zoomRatio = 1.0f,
+            )
+        }
+    }
 
     fun setAspectFrame(frame: AspectRatioFrame) = updateSettings { it.copy(aspectFrame = frame) }
 
@@ -329,15 +482,116 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
         it.copy(lowLightBoostEnabled = next)
     }
 
-    fun toggleAiBlur() = updateSettings {
-        val next = !it.aiBlurEnabled
-        if (!next) _aiBlurBitmap.value = null
-        postBanner(if (next) "AI Background Bokeh Blur ON" else "AI Background Blur OFF")
-        it.copy(aiBlurEnabled = next)
+    fun toggleAiBlur() {
+        var turnedOn = false
+        updateSettings {
+            val next = !it.aiBlurEnabled
+            turnedOn = next
+            if (!next) _aiBlurBitmap.value = null
+            postBanner(if (next) "Portrait Bokeh Blur ON (People + Objects)" else "Background Blur OFF")
+            it.copy(aiBlurEnabled = next)
+        }
+        if (turnedOn) {
+            aiProcessor.warmUp()
+            _uiState.update {
+                it.copy(telemetry = it.telemetry.copy(bokehMode = BokehActiveMode.WARMING))
+            }
+        } else {
+            _uiState.update {
+                it.copy(telemetry = it.telemetry.copy(bokehMode = BokehActiveMode.OFF))
+            }
+        }
     }
 
     fun setAiBlurStrength(strength: Float) = updateSettings {
         it.copy(aiBlurStrength = strength.coerceIn(0.2f, 1.0f))
+    }
+
+    fun toggleAutoProcessPortraitVideo() = updateSettings {
+        val next = !it.autoProcessPortraitVideo
+        postBanner(if (next) "Auto Post-Record Portrait Video ON" else "Auto Post-Record Portrait Video OFF")
+        it.copy(autoProcessPortraitVideo = next)
+    }
+
+    fun startPortraitVideoProcessing(
+        sourceUri: Uri,
+        sourceClipName: String,
+        blurStrength: Float = _uiState.value.settings.aiBlurStrength.coerceAtLeast(0.55f),
+    ) {
+        if (_uiState.value.postProcessing.isProcessing) {
+            postBanner("Portrait render already in progress.")
+            return
+        }
+        val snapshot = _uiState.value
+        val focusPt = snapshot.focusReticleNormalized ?: (0.5f to 0.45f)
+        val grading = snapshot.settings.grading
+        val customTreeUri = snapshot.settings.customStorageTreeUri
+
+        cancelPortraitFlag.set(false)
+        _uiState.update {
+            it.copy(
+                postProcessing = PostProcessingState(
+                    isProcessing = true,
+                    progress = 0f,
+                    currentFrame = 0,
+                    totalFrames = 0,
+                    statusText = "Preparing portrait bokeh...",
+                    sourceClipName = sourceClipName,
+                )
+            )
+        }
+
+        portraitJob = viewModelScope.launch {
+            val savedUri = PortraitVideoProcessor.processVideoClip(
+                context = getApplication(),
+                sourceUri = sourceUri,
+                sourceClipName = sourceClipName,
+                blurStrength = blurStrength,
+                grading = grading,
+                focusCenterNorm = focusPt,
+                customStorageTreeUri = customTreeUri,
+                mediaRepository = mediaRepo,
+                aiProcessor = aiProcessor,
+                onProgress = { progress, frame, total, statusText ->
+                    _uiState.update {
+                        it.copy(
+                            postProcessing = it.postProcessing.copy(
+                                isProcessing = true,
+                                progress = progress,
+                                currentFrame = frame,
+                                totalFrames = total,
+                                statusText = statusText,
+                            )
+                        )
+                    }
+                },
+                onCancelCheck = { cancelPortraitFlag.get() },
+            )
+            val wasCancelled = cancelPortraitFlag.get()
+            _uiState.update {
+                it.copy(
+                    postProcessing = PostProcessingState(outputUri = savedUri),
+                    lastCapturedUri = savedUri ?: it.lastCapturedUri,
+                )
+            }
+            when {
+                wasCancelled -> postBanner("Portrait video processing cancelled.")
+                savedUri != null -> {
+                    refreshMediaLibrary()
+                    postBanner("Portrait bokeh video saved!")
+                }
+                else -> postBanner("Could not process portrait video for this clip.")
+            }
+        }
+    }
+
+    fun cancelPortraitVideoProcessing() {
+        cancelPortraitFlag.set(true)
+        _uiState.update {
+            it.copy(
+                postProcessing = it.postProcessing.copy(statusText = "Cancelling...")
+            )
+        }
     }
 
     fun toggleFaceDetection() = updateSettings {
@@ -397,7 +651,20 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
             cameraController.stopVideoRecording()
             return
         }
-        val clipName = cameraController.startVideoRecording(enableAudio = state.hasAudioPermission) { event ->
+
+        // Release live VU AudioRecord right before CameraX Recorder opens the mic!
+        audioInputManager.stopLiveVuMonitor()
+        val enableAudio = state.hasAudioPermission && state.settings.audioCaptureEnabled
+        if (enableAudio) {
+            audioInputManager.applyPreferredRouting(state.settings.selectedAudioDeviceId)
+        } else if (state.settings.audioCaptureEnabled && !state.hasAudioPermission) {
+            postBanner("Recording without audio (Mic permission missing).")
+        }
+
+        val clipName = cameraController.startVideoRecording(
+            settings = state.settings,
+            enableAudio = enableAudio,
+        ) { event, safOutputUri ->
             when (event) {
                 is VideoRecordEvent.Start -> {
                     _uiState.update {
@@ -422,8 +689,8 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
                                 recordedBytes = stats.numBytesRecorded,
                             ),
                             telemetry = it.telemetry.copy(
-                                audioLevelCh1 = (amp * 1.15f).coerceIn(0.03f, 1f),
-                                audioLevelCh2 = (amp * 0.92f).coerceIn(0.03f, 1f),
+                                audioLevelCh1 = if (enableAudio) (amp * 1.25f).coerceIn(0.05f, 1f) else 0.02f,
+                                audioLevelCh2 = if (enableAudio) (amp * 1.05f).coerceIn(0.05f, 1f) else 0.02f,
                             ),
                         )
                     }
@@ -435,26 +702,51 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
                     _uiState.update { it.copy(recording = it.recording.copy(isPaused = false)) }
                 }
                 is VideoRecordEvent.Finalize -> {
-                    val savedUri = if (!event.hasError()) event.outputResults.outputUri else null
+                    val resultUri = if (!event.hasError()) {
+                        val u = event.outputResults.outputUri
+                        if (u == Uri.EMPTY) safOutputUri else u
+                    } else {
+                        null
+                    }
                     _uiState.update {
                         it.copy(
                             recording = RecordingState(),
-                            lastCapturedUri = savedUri ?: it.lastCapturedUri,
+                            lastCapturedUri = resultUri ?: it.lastCapturedUri,
                             telemetry = it.telemetry.copy(audioLevelCh1 = 0.04f, audioLevelCh2 = 0.04f),
                         )
                     }
+                    restartPreRecordVuMonitor()
                     if (event.hasError()) {
                         Log.e("ShooterRec", "Recording finalize error=${event.error}", event.cause)
                         postBanner("Recording stopped (error code ${event.error}).")
                     } else {
-                        postBanner("Saved high-bitrate clip to Movies/Shooter.")
+                        val savedClipName = _uiState.value.recording.currentClipName.ifBlank { "SHOOTER_CLIP" }
+                        val currentSettings = _uiState.value.settings
+                        postBanner("Saved clip to ${currentSettings.customStorageLabel}.")
                         refreshMediaLibrary()
+                        // Automatic post-recording portrait bokeh & LUT pass (Cinematic Mode style)
+                        val shouldPostProcess = resultUri != null &&
+                            currentSettings.autoProcessPortraitVideo &&
+                            (currentSettings.aiBlurEnabled || currentSettings.grading.profile != ColorProfile.REC_709)
+                        if (shouldPostProcess && resultUri != null) {
+                            startPortraitVideoProcessing(
+                                sourceUri = resultUri,
+                                sourceClipName = savedClipName,
+                                blurStrength = if (currentSettings.aiBlurEnabled) {
+                                    currentSettings.aiBlurStrength
+                                } else {
+                                    0f
+                                },
+                            )
+                        }
                     }
                 }
             }
         }
         if (clipName != null) {
             _uiState.update { it.copy(recording = it.recording.copy(currentClipName = clipName)) }
+        } else {
+            restartPreRecordVuMonitor()
         }
     }
 
@@ -481,7 +773,7 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
             settings = _uiState.value.settings,
             onSaved = { uri ->
                 _uiState.update { it.copy(lastCapturedUri = uri ?: it.lastCapturedUri) }
-                postBanner("Captured graded photo to Pictures/Shooter.")
+                postBanner("Saved photo to ${_uiState.value.settings.customStorageLabel}.")
                 refreshMediaLibrary()
             },
             onError = { msg -> postBanner(msg) },
@@ -489,8 +781,9 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun refreshMediaLibrary() {
+        val treeUri = _uiState.value.settings.customStorageTreeUri
         viewModelScope.launch {
-            val items = mediaRepo.loadCapturedMedia()
+            val items = mediaRepo.loadCapturedMedia(treeUri)
             _uiState.update { state ->
                 state.copy(
                     mediaItems = items,
@@ -518,11 +811,15 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun updateSettings(transform: (ManualCameraSettings) -> ManualCameraSettings) {
+        var latestSettings: ManualCameraSettings? = null
         _uiState.update { state ->
             val updated = transform(state.settings)
+            latestSettings = updated
+            state.copy(settings = updated)
+        }
+        latestSettings?.let { updated ->
             cameraController.applyLiveManualControls(updated)
             pendingPrefsSave.value = updated
-            state.copy(settings = updated)
         }
     }
 
@@ -555,6 +852,9 @@ class ShooterViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
+        cancelPortraitFlag.set(true)
+        portraitJob?.cancel()
+        audioInputManager.release()
         webcamServer.stop()
         cameraController.release()
         aiProcessor.close()

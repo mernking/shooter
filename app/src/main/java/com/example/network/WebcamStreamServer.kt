@@ -24,9 +24,11 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.Inet4Address
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -36,13 +38,17 @@ class WebcamStreamServer(
     private val stateSnapshotProvider: () -> Triple<ManualCameraSettings, DeviceTelemetry, RecordingState>,
     private val onRemoteCommand: (String) -> Unit,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
+        Log.w("ShooterWebcam", "Handled webcam coroutine error", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private var serverJob: Job? = null
     private var serverSocket: ServerSocket? = null
 
     private val latestFrame = AtomicReference<ByteArray?>(null)
     private val frameSequence = AtomicLong(0L)
     private val activeMjpegClients = AtomicInteger(0)
+    private val isStarting = AtomicBoolean(false)
 
     private val _status = MutableStateFlow(WebcamServerStatus())
     val status: StateFlow<WebcamServerStatus> = _status.asStateFlow()
@@ -63,44 +69,55 @@ class WebcamStreamServer(
     }
 
     fun start(preferredPort: Int = 8080) {
-        if (_status.value.isRunning) return
+        if (_status.value.isRunning || !isStarting.compareAndSet(false, true)) return
+        serverJob?.cancel()
         serverJob = scope.launch {
             var boundSocket: ServerSocket? = null
             var boundPort = preferredPort
-            for (candidate in preferredPort..(preferredPort + 10)) {
-                try {
-                    boundSocket = ServerSocket(candidate)
-                    boundPort = candidate
-                    break
-                } catch (_: Exception) {
-                    // Try next port
+            try {
+                for (candidate in preferredPort..(preferredPort + 10)) {
+                    try {
+                        boundSocket = ServerSocket().apply {
+                            reuseAddress = true
+                            bind(InetSocketAddress(candidate))
+                        }
+                        boundPort = candidate
+                        break
+                    } catch (_: Exception) {
+                        // Try next port
+                    }
                 }
-            }
-            if (boundSocket == null) {
+                if (boundSocket == null) {
+                    _status.update {
+                        it.copy(
+                            isRunning = false,
+                            lastError = "Unable to bind webcam server port $preferredPort.",
+                        )
+                    }
+                    return@launch
+                }
+
+                serverSocket = boundSocket
+                val urls = discoverLocalIpv4Addresses().map { ip -> "http://$ip:$boundPort" }
                 _status.update {
                     it.copy(
-                        isRunning = false,
-                        lastError = "Unable to bind webcam server port $preferredPort.",
+                        isRunning = true,
+                        port = boundPort,
+                        localUrls = urls,
+                        lastError = null,
                     )
                 }
-                return@launch
-            }
-
-            serverSocket = boundSocket
-            val urls = discoverLocalIpv4Addresses().map { ip -> "http://$ip:$boundPort" }
-            _status.update {
-                it.copy(
-                    isRunning = true,
-                    port = boundPort,
-                    localUrls = urls,
-                    lastError = null,
-                )
+            } finally {
+                isStarting.set(false)
             }
 
             while (isActive && !boundSocket.isClosed) {
                 try {
                     val client = boundSocket.accept()
-                    launch { handleClient(client) }
+                    launch(exceptionHandler) {
+                        runCatching { handleClient(client) }
+                            .onFailure { Log.w("ShooterWebcam", "Client socket closed/error", it) }
+                    }
                 } catch (e: Exception) {
                     if (isActive && !boundSocket.isClosed) {
                         Log.w("ShooterWebcam", "Accept error", e)
@@ -111,6 +128,7 @@ class WebcamStreamServer(
     }
 
     fun stop() {
+        isStarting.set(false)
         runCatching { serverSocket?.close() }
         serverSocket = null
         serverJob?.cancel()
@@ -404,7 +422,7 @@ class WebcamStreamServer(
     private fun discoverLocalIpv4Addresses(): List<String> {
         val result = mutableListOf<String>()
         runCatching {
-            val interfaces = NetworkInterface.getNetworkInterfaces()
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             while (interfaces.hasMoreElements()) {
                 val nif = interfaces.nextElement()
                 if (!nif.isUp || nif.isLoopback) continue

@@ -24,4 +24,7 @@
     <string name="cd_focus_peaking">Toggle focus peaking overlay</string>
     <string name="cd_flag_clip">Flag current moment</string>
     <string name="cd_back">Navigate back</string>
+    <string name="cd_aspect_dropdown">Choose aspect ratio or custom frame</string>
+    <string name="cd_audio_device">Select audio input microphone</string>
+    <string name="cd_camera_picker">Select camera lens or dual recording layout</string>
 </resources>

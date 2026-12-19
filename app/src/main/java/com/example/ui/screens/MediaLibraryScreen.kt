@@ -57,6 +57,8 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.request.videoFrameMillis
 import com.example.R
 import com.example.camera.CapturedMediaItem
 import com.example.camera.ShooterViewModel
@@ -281,8 +283,31 @@ fun MediaLibraryScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        if (item.isVideo && !item.displayName.contains("_PORTRAIT", ignoreCase = true)) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("vault_portrait_blur_button")
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(TallyOrange.copy(alpha = 0.22f))
+                                    .border(1.dp, TallyOrange, RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        viewModel.startPortraitVideoProcessing(
+                                            sourceUri = item.uri,
+                                            sourceClipName = item.displayName,
+                                        )
+                                        selectedItem = null
+                                        onBack()
+                                    }
+                                    .padding(vertical = 14.dp, horizontal = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("Portrait Blur", style = MaterialTheme.typography.labelLarge, color = TallyOrange)
+                            }
+                        }
+
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -314,7 +339,7 @@ fun MediaLibraryScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Icon(Icons.Rounded.Share, contentDescription = null, tint = TitaniumWhite, modifier = Modifier.size(18.dp))
-                                Text("Export / Share", style = MaterialTheme.typography.labelLarge, color = TitaniumWhite)
+                                Text("Export", style = MaterialTheme.typography.labelLarge, color = TitaniumWhite)
                             }
                         }
 
@@ -344,6 +369,17 @@ private fun MediaGridCard(
     item: CapturedMediaItem,
     onClick: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val imageModel = remember(item.uri, item.isVideo) {
+        ImageRequest.Builder(context)
+            .data(item.uri)
+            .apply {
+                if (item.isVideo) {
+                    videoFrameMillis(500L)
+                }
+            }
+            .build()
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -354,7 +390,7 @@ private fun MediaGridCard(
             .clickable(onClick = onClick),
     ) {
         AsyncImage(
-            model = item.uri,
+            model = imageModel,
             contentDescription = item.displayName,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
